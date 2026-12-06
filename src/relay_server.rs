@@ -25,13 +25,14 @@ use std::{
     io::prelude::*,
     io::Error,
     net::SocketAddr,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{atomic::{AtomicUsize, Ordering}, Arc},
 };
 
 type Usage = (usize, usize, usize, usize);
+type WaitingPeer = (Arc<()>, Box<dyn StreamTrait>);
 
 lazy_static::lazy_static! {
-    static ref PEERS: Mutex<HashMap<String, Box<dyn StreamTrait>>> = Default::default();
+    static ref PEERS: Mutex<HashMap<String, WaitingPeer>> = Default::default();
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
@@ -39,9 +40,31 @@ lazy_static::lazy_static! {
 
 static DOWNGRADE_THRESHOLD_100: AtomicUsize = AtomicUsize::new(66); // 0.66
 static DOWNGRADE_START_CHECK: AtomicUsize = AtomicUsize::new(1_800_000); // in ms
-static LIMIT_SPEED: AtomicUsize = AtomicUsize::new(4 * 1024 * 1024); // in bit/s
+static LIMIT_SPEED: AtomicUsize = AtomicUsize::new(32 * 1024 * 1024); // in bit/s
 static TOTAL_BANDWIDTH: AtomicUsize = AtomicUsize::new(1024 * 1024 * 1024); // in bit/s
-static SINGLE_BANDWIDTH: AtomicUsize = AtomicUsize::new(16 * 1024 * 1024); // in bit/s
+static SINGLE_BANDWIDTH: AtomicUsize = AtomicUsize::new(128 * 1024 * 1024); // in bit/s
+/// Timeout (in milliseconds) for a single unidirectional relay write.
+///
+/// Forwarding inside `relay()` is done with `.await` calls placed in the
+/// `select!` branch handlers. If the receiver stops reading (zero window,
+/// stuck process, half-open socket), such a write blocks forever and the loop
+/// never gets back to `select!` to poll the idle timer. The relay then
+/// forwards nothing, never times out and keeps both sockets open, which shows
+/// up as the remote side stuck at "connected but waiting for video".
+///
+/// It only triggers when writes really cannot make progress: `send_raw` just
+/// copies bytes into the kernel send buffer, which takes milliseconds even on
+/// a slow link. Can be overridden with RELAY_WRITE_TIMEOUT (in seconds).
+static RELAY_WRITE_TIMEOUT: AtomicUsize = AtomicUsize::new(15_000); // in ms
+/// Only the relay request that opens a pair is a framed message of ours; pairing lifts
+/// this bound for a leg that stays framed.
+const MAX_RELAY_REQUEST_LEN: usize = 128 << 10;
+/// Fixed at the handshake, sized for the session a websocket leg carries once paired.
+/// Smaller than tungstenite's 128 KiB default so idle connections pay less.
+const WS_BUFFER_SIZE: usize = 64 << 10;
+/// tungstenite's own defaults, so lifting the bound restores the transport rather than widening it.
+const WS_DEFAULT_MAX_MESSAGE_SIZE: usize = 64 << 20;
+const WS_DEFAULT_MAX_FRAME_SIZE: usize = 16 << 20;
 const BLACKLIST_FILE: &str = "blacklist.txt";
 const BLOCKLIST_FILE: &str = "blocklist.txt";
 
@@ -146,7 +169,17 @@ fn check_params() {
     log::info!(
         "SINGLE_BANDWIDTH: {}Mb/s",
         SINGLE_BANDWIDTH.load(Ordering::SeqCst) as f64 / 1024. / 1024.
-    )
+    );
+    let tmp = std::env::var("RELAY_WRITE_TIMEOUT")
+        .map(|x| x.parse::<usize>().unwrap_or(0))
+        .unwrap_or(0);
+    if tmp > 0 {
+        RELAY_WRITE_TIMEOUT.store(tmp * 1000, Ordering::SeqCst);
+    }
+    log::info!(
+        "RELAY_WRITE_TIMEOUT: {}s",
+        RELAY_WRITE_TIMEOUT.load(Ordering::SeqCst) / 1000
+    );
 }
 
 async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
@@ -356,6 +389,7 @@ async fn io_loop(listener: TcpListener, listener2: TcpListener, key: &str) {
     }
 }
 
+/// Accepts a relay connection and routes loopback console requests separately.
 async fn handle_connection(
     stream: TcpStream,
     addr: SocketAddr,
@@ -372,14 +406,21 @@ async fn handle_connection(
             if let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await {
                 if let Ok(data) = std::str::from_utf8(&buffer[..n]) {
                     let res = check_cmd(data, limiter).await;
-                    stream.write(res.as_bytes()).await.ok();
+                    if let Err(err) = timeout(1000, stream.write_all(res.as_bytes()))
+                        .await
+                        .unwrap_or_else(|elapsed| Err(elapsed.into()))
+                    {
+                        log::warn!("Failed to send the console reply: {err}");
+                    }
                 }
             }
         });
         return;
     }
     let ip = ip.to_string();
-    if BLOCKLIST.read().await.get(&ip).is_some() {
+    let reported = addr.ip().to_string();
+    let listed = |list: &HashSet<String>| list.contains(&ip) || list.contains(&reported);
+    if listed(&*BLOCKLIST.read().await) {
         log::info!("{} blocked", ip);
         return;
     }
@@ -390,6 +431,7 @@ async fn handle_connection(
     });
 }
 
+/// Prepares a TCP or WebSocket relay stream and begins pairing.
 async fn make_pair(
     stream: TcpStream,
     mut addr: SocketAddr,
@@ -405,16 +447,30 @@ async fn make_pair(
                 .get("X-Real-IP")
                 .or_else(|| headers.get("X-Forwarded-For"))
                 .and_then(|header_value| header_value.to_str().ok());
+            let real_port = headers
+                .get("X-Real-Port")
+                .and_then(|header_value| header_value.to_str().ok());
             if let Some(ip) = real_ip {
+                let port = real_port
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .unwrap_or(0);
                 if ip.contains('.') {
-                    addr = format!("{ip}:0").parse().unwrap_or(addr);
+                    addr = format!("{ip}:{port}").parse().unwrap_or(addr);
                 } else {
-                    addr = format!("[{ip}]:0").parse().unwrap_or(addr);
+                    addr = format!("[{ip}]:{port}").parse().unwrap_or(addr);
                 }
             }
             Ok(response)
         };
-        let ws_stream = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
+        // The message bound is set in make_pair_, once the handshake is done.
+        let ws_config = tungstenite::protocol::WebSocketConfig::default()
+            .read_buffer_size(WS_BUFFER_SIZE)
+            .write_buffer_size(WS_BUFFER_SIZE);
+        let ws_stream = timeout(
+            30_000,
+            tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
+        )
+        .await??;
         make_pair_(ws_stream, addr, key, limiter).await;
     } else {
         make_pair_(FramedStream::from(stream, addr), addr, key, limiter).await;
@@ -422,17 +478,34 @@ async fn make_pair(
     Ok(())
 }
 
+/// Checks a configured relay key and pairs a request with a waiting connection.
 async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limiter: Limiter) {
     let mut stream = stream;
-    if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
+    stream.set_max_packet_length(MAX_RELAY_REQUEST_LEN);
+    let received = timeout(30_000, stream.recv()).await;
+    if let Ok(Some(Err(e))) = &received {
+        // BytesCodec sets InvalidData on "Too big packet"; the WS recv impl above
+        // maps tungstenite's Capacity family onto the same kind. Anything else
+        // (idle timeout, connection reset, non-size protocol error) stays silent.
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            log::warn!(
+                "Relay request from {:?} exceeded the {} byte first-frame bound: {}",
+                addr,
+                MAX_RELAY_REQUEST_LEN,
+                e
+            );
+        }
+    }
+    if let Ok(Some(Ok(bytes))) = received {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
                 if !key.is_empty() && rf.licence_key != key {
                     return;
                 }
                 if !rf.uuid.is_empty() {
-                    let mut peer = PEERS.lock().await.remove(&rf.uuid);
-                    if let Some(peer) = peer.as_mut() {
+                    let mut peers = PEERS.lock().await;
+                    if let Some((_, mut peer)) = peers.remove(&rf.uuid) {
+                        drop(peers);
                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
                         let id = format!("{}:{}", addr.ip(), addr.port());
                         USAGE.write().await.insert(id.clone(), Default::default());
@@ -440,8 +513,14 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             peer.set_raw();
                             stream.set_raw();
                             log::info!("Both are raw");
+                        } else {
+                            // A leg that stays framed now carries session data, so drop the
+                            // relay-request-only bound. Websocket legs keep their transport
+                            // default (the stub below is a no-op until tungstenite is aligned).
+                            peer.set_max_packet_length(usize::MAX);
+                            stream.set_max_packet_length(usize::MAX);
                         }
-                        if let Err(err) = relay(addr, &mut stream, peer, limiter, id.clone()).await
+                        if let Err(err) = relay(addr, &mut stream, &mut peer, limiter, id.clone()).await
                         {
                             log::info!("Relay of {} closed: {}", addr, err);
                         } else {
@@ -450,9 +529,11 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                         USAGE.write().await.remove(&id);
                     } else {
                         log::info!("New relay request {} from {}", rf.uuid, addr);
-                        PEERS.lock().await.insert(rf.uuid.clone(), Box::new(stream));
+                        let generation = Arc::new(());
+                        peers.insert(rf.uuid.clone(), (generation.clone(), Box::new(stream)));
+                        drop(peers);
                         sleep(30.).await;
-                        PEERS.lock().await.remove(&rf.uuid);
+                        expire_waiter(&mut *PEERS.lock().await, &rf.uuid, &generation);
                     }
                 }
             }
@@ -460,6 +541,39 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
     }
 }
 
+/// Removes a waiting connection only if it still owns the requested pair ID.
+fn expire_waiter(peers: &mut HashMap<String, WaitingPeer>, id: &str, generation: &Arc<()>) {
+    if peers.get(id).map(|(current, _)| Arc::ptr_eq(current, generation)).unwrap_or(false) {
+        peers.remove(id);
+    }
+}
+
+/// Unidirectional forwarding with a write timeout.
+///
+/// `send_raw` hangs forever when the receiver does not read (see
+/// [`RELAY_WRITE_TIMEOUT`]); turning that into a regular error lets [`relay`]
+/// return quickly so that both sockets get closed together.
+///
+/// `to` names the write target: "peer" is the connection that arrived first and
+/// was parked in `PEERS`, "stream" is the one that arrived later and completed
+/// the pairing. The address logged by `make_pair_` ("Relay of ...") is the latter.
+async fn send_with_timeout(
+    stream: &mut (dyn StreamTrait + '_),
+    bytes: Bytes,
+    to: &str,
+) -> ResultType<()> {
+    let ms = RELAY_WRITE_TIMEOUT.load(Ordering::SeqCst) as u64;
+    match timeout(ms, stream.send_raw(bytes)).await {
+        Ok(res) => res,
+        Err(_) => bail!(
+            "send to {} timeout ({}s), receiver is not reading",
+            to,
+            ms / 1000
+        ),
+    }
+}
+
+/// Forwards traffic in both directions while enforcing relay limits and timeouts.
 async fn relay(
     addr: SocketAddr,
     stream: &mut impl StreamTrait,
@@ -468,6 +582,9 @@ async fn relay(
     id: String,
 ) -> ResultType<()> {
     let ip = addr.ip().to_string();
+    // The dual-stack listener reports an IPv4 client as ::ffff:a.b.c.d; lists may hold either form.
+    let unmapped = hbb_common::try_into_v4(addr).ip().to_string();
+    let listed = |list: &HashSet<String>| list.contains(&ip) || list.contains(&unmapped);
     let mut tm = std::time::Instant::now();
     let mut elapsed = 0;
     let mut total = 0;
@@ -497,7 +614,7 @@ async fn relay(
                     total += nb;
                     total_s += nb;
                     if !bytes.is_empty() {
-                        stream.send_raw(bytes.into()).await?;
+                        send_with_timeout(&mut *stream, bytes.into(), "stream").await?;
                     }
                 } else {
                     break;
@@ -516,7 +633,7 @@ async fn relay(
                     total += nb;
                     total_s += nb;
                     if !bytes.is_empty() {
-                        peer.send_raw(bytes.into()).await?;
+                        send_with_timeout(&mut **peer, bytes.into(), "peer").await?;
                     }
                 } else {
                     break;
@@ -531,11 +648,11 @@ async fn relay(
 
         let n = tm.elapsed().as_millis() as usize;
         if n >= 1_000 {
-            if BLOCKLIST.read().await.get(&ip).is_some() {
+            if listed(&*BLOCKLIST.read().await) {
                 log::info!("{} blocked", ip);
                 break;
             }
-            blacked = BLACKLIST.read().await.get(&ip).is_some();
+            blacked = listed(&*BLACKLIST.read().await);
             tm = std::time::Instant::now();
             let speed = total_s / n;
             if speed > highest_s {
@@ -564,6 +681,98 @@ async fn relay(
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestStream {
+        data: Option<BytesMut>,
+        blocked: bool,
+    }
+
+    #[async_trait]
+    impl StreamTrait for TestStream {
+        /// Provides the test stream receive behavior.
+        async fn recv(&mut self) -> Option<Result<BytesMut, Error>> {
+            match self.data.take() {
+                Some(data) => Some(Ok(data)),
+                None => std::future::pending().await,
+            }
+        }
+        /// Simulates a relay write for the test stream.
+        async fn send_raw(&mut self, _: Bytes) -> ResultType<()> {
+            if self.blocked { std::future::pending().await } else { Ok(()) }
+        }
+        /// Uses non-WebSocket framing for the test stream.
+        fn is_ws(&self) -> bool { false }
+        /// Leaves the test stream unchanged when raw mode is requested.
+        fn set_raw(&mut self) {}
+        fn set_max_packet_length(&mut self, _: usize) {}
+    }
+
+    #[tokio::test]
+    async fn only_a_blocklisted_ipv4_client_on_the_dual_stack_listener_is_cut_off() {
+        // The plain form is what `ba` is usually given; the mapped one is what `usage` shows.
+        // A client not listed must outlive the first list check, which runs at 3 s.
+        for (entry, client, cut_off) in [
+            ("192.0.2.55", "[::ffff:192.0.2.55]:1", true),
+            ("::ffff:192.0.2.55", "[::ffff:192.0.2.55]:1", true),
+            ("192.0.2.55", "[::ffff:192.0.2.56]:1", false),
+        ] {
+            BLOCKLIST.write().await.insert(entry.to_owned());
+            let mut stream = TestStream {
+                data: None,
+                blocked: false,
+            };
+            let mut peer: Box<dyn StreamTrait> = Box::new(TestStream {
+                data: None,
+                blocked: false,
+            });
+            let result = timeout(
+                if cut_off { 10_000 } else { 4_000 },
+                relay(
+                    client.parse().unwrap(),
+                    &mut stream,
+                    &mut peer,
+                    Limiter::new(1_000_000.),
+                    "blocklist-test".to_owned(),
+                ),
+            )
+            .await;
+            BLOCKLIST.write().await.remove(entry);
+            assert!(
+                matches!((cut_off, &result), (true, Ok(Ok(()))) | (false, Err(_))),
+                "client {client}, blocklist entry {entry}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_blocklisted_in_either_form_is_refused_at_accept() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for (entry, refused) in [
+            ("192.0.2.57", true),
+            ("::ffff:192.0.2.57", true),
+            ("192.0.2.58", false),
+        ] {
+            BLOCKLIST.write().await.insert(entry.to_owned());
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let addr = "[::ffff:192.0.2.57]:1".parse().unwrap();
+            handle_connection(stream, addr, &Limiter::new(1_000_000.), "", false).await;
+            BLOCKLIST.write().await.remove(entry);
+            let read = timeout(1_000, client.read(&mut [0; 1])).await;
+            assert!(
+                matches!((refused, &read), (true, Ok(Ok(0))) | (false, Err(_))),
+                "blocklist entry {entry}: {read:?}"
+            );
+        }
+    }
+}
+
+/// Returns the configured relay key or resolves a signing key to its public value.
 fn get_server_sk(key: &str) -> String {
     let mut key = key.to_owned();
     if let Ok(sk) = base64::decode(&key) {
@@ -591,6 +800,7 @@ trait StreamTrait: Send + Sync + 'static {
     async fn send_raw(&mut self, bytes: Bytes) -> ResultType<()>;
     fn is_ws(&self) -> bool;
     fn set_raw(&mut self);
+    fn set_max_packet_length(&mut self, n: usize);
 }
 
 #[async_trait]
@@ -610,6 +820,10 @@ impl StreamTrait for FramedStream {
     fn set_raw(&mut self) {
         self.set_raw();
     }
+
+    fn set_max_packet_length(&mut self, n: usize) {
+        self.codec_mut().set_max_packet_length(n);
+    }
 }
 
 #[async_trait]
@@ -625,7 +839,18 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
                         _ => Some(Ok(BytesMut::new())),
                     }
                 }
-                Err(err) => Some(Err(Error::new(std::io::ErrorKind::Other, err.to_string()))),
+                Err(err) => {
+                    // Route tungstenite's size-capacity errors to InvalidData so callers
+                    // can discriminate them with `err.kind()` and both WS and framed legs
+                    // share the same convention BytesCodec already uses for its
+                    // "Too big packet" rejection.
+                    let kind = if matches!(err, tungstenite::Error::Capacity(_)) {
+                        std::io::ErrorKind::InvalidData
+                    } else {
+                        std::io::ErrorKind::Other
+                    };
+                    Some(Err(Error::new(kind, err.to_string())))
+                }
             }
         } else {
             None
@@ -633,9 +858,7 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
     }
 
     async fn send_raw(&mut self, bytes: Bytes) -> ResultType<()> {
-        Ok(self
-            .send(tungstenite::Message::Binary(bytes.to_vec()))
-            .await?) // to-do: poor performance
+        Ok(self.send(tungstenite::Message::Binary(bytes)).await?)
     }
 
     fn is_ws(&self) -> bool {
@@ -643,4 +866,150 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
     }
 
     fn set_raw(&mut self) {}
+
+    fn set_max_packet_length(&mut self, n: usize) {
+        self.set_config(|c| {
+            c.max_message_size = Some(n.min(WS_DEFAULT_MAX_MESSAGE_SIZE));
+            c.max_frame_size = Some(n.min(WS_DEFAULT_MAX_FRAME_SIZE));
+        });
+    }
+}
+
+#[cfg(test)]
+mod message_size_tests {
+    use super::*;
+    use hbb_common::{bytes_codec::BytesCodec, tokio_util::codec::Encoder};
+
+    async fn serve_one(ws: bool) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            allow_err!(make_pair(stream, addr, "", <Limiter>::new(f64::INFINITY), ws).await);
+        });
+        addr
+    }
+
+    fn relay_request(uuid: &str) -> Vec<u8> {
+        let mut msg = RendezvousMessage::new();
+        msg.set_request_relay(RequestRelay {
+            uuid: uuid.to_owned(),
+            ..Default::default()
+        });
+        msg.write_to_bytes().unwrap()
+    }
+
+    #[hbb_common::tokio::test]
+    async fn relay_request_over_the_bound_is_refused_on_its_header() {
+        let addr = serve_one(false).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let payload_len = MAX_RELAY_REQUEST_LEN + 1;
+        let mut frame = BytesMut::new();
+        BytesCodec::new()
+            .encode(Bytes::from(vec![0u8; payload_len]), &mut frame)
+            .unwrap();
+        client.write_all(&frame[..frame.len() - payload_len]).await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = timeout(5_000, client.read(&mut byte))
+            .await
+            .expect("hbbr waited for the payload of an oversized relay request");
+        assert_eq!(read.unwrap(), 0);
+    }
+
+    async fn ws_client(addr: SocketAddr) -> tokio_tungstenite::WebSocketStream<TcpStream> {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        tokio_tungstenite::client_async(format!("ws://{addr}"), stream)
+            .await
+            .unwrap()
+            .0
+    }
+
+    #[hbb_common::tokio::test]
+    async fn ws_relay_request_over_the_bound_is_refused_on_its_header() {
+        let addr = serve_one(true).await;
+        let mut ws = ws_client(addr).await;
+        let client = ws.get_mut();
+        let mut header = vec![0x82, 0xff];
+        header.extend_from_slice(&(MAX_RELAY_REQUEST_LEN as u64 + 1).to_be_bytes());
+        header.extend_from_slice(&[1, 2, 3, 4]);
+        client.write_all(&header).await.unwrap();
+        let mut buf = [0u8; 256];
+        let closed = timeout(5_000, async {
+            while client.read(&mut buf).await.unwrap_or(0) > 0 {}
+        })
+        .await;
+        assert!(closed.is_ok(), "hbbr waited for the payload of an oversized relay request");
+    }
+
+    #[hbb_common::tokio::test]
+    async fn paired_legs_carry_frames_past_the_relay_request_bound() {
+        let uuid = "paired-legs";
+        let ws_addr = serve_one(true).await;
+        let tcp_addr = serve_one(false).await;
+        let mut ws = ws_client(ws_addr).await;
+        ws.send(tungstenite::Message::Binary(relay_request(uuid).into()))
+            .await
+            .unwrap();
+        // Park the websocket leg first, so the tcp leg is the one that pairs.
+        timeout(5_000, async {
+            while !PEERS.lock().await.contains_key(uuid) {
+                sleep(0.01).await;
+            }
+        })
+        .await
+        .expect("websocket leg never parked");
+        let mut tcp = FramedStream::from(TcpStream::connect(tcp_addr).await.unwrap(), tcp_addr);
+        tcp.send_bytes(relay_request(uuid).into()).await.unwrap();
+        let big = vec![7u8; MAX_RELAY_REQUEST_LEN * 2];
+        tcp.send_bytes(big.clone().into()).await.unwrap();
+        let got = timeout(5_000, ws.next())
+            .await
+            .expect("relay did not forward the tcp frame")
+            .expect("relay closed the websocket leg")
+            .unwrap();
+        assert_eq!(got.into_data(), big);
+        ws.send(tungstenite::Message::Binary(big.clone().into()))
+            .await
+            .unwrap();
+        let got = tcp
+            .next_timeout(5_000)
+            .await
+            .expect("relay did not forward the websocket message")
+            .unwrap();
+        assert_eq!(&got[..], &big[..]);
+    }
+}
+
+#[cfg(test)]
+mod waiter_tests {
+    use super::*;
+
+    struct TestStream;
+
+    #[async_trait]
+    impl StreamTrait for TestStream {
+        /// Provides the test stream receive behavior.
+        async fn recv(&mut self) -> Option<Result<BytesMut, Error>> { None }
+        /// Simulates a relay write for the test stream.
+        async fn send_raw(&mut self, _: Bytes) -> ResultType<()> { Ok(()) }
+        /// Uses non-WebSocket framing for the test stream.
+        fn is_ws(&self) -> bool { false }
+        /// Leaves the test stream unchanged when raw mode is requested.
+        fn set_raw(&mut self) {}
+        /// No-op size cap for the test stream.
+        fn set_max_packet_length(&mut self, _: usize) {}
+    }
+
+    /// Checks that an old timeout cannot remove a replacement waiter.
+    #[test]
+    fn old_waiter_cannot_expire_a_reused_pair_id() {
+        let old = Arc::new(());
+        let current = Arc::new(());
+        let mut peers: HashMap<String, WaitingPeer> = HashMap::new();
+        peers.insert("pair".to_owned(), (current.clone(), Box::new(TestStream)));
+        expire_waiter(&mut peers, "pair", &old);
+        assert!(peers.contains_key("pair"));
+        expire_waiter(&mut peers, "pair", &current);
+        assert!(!peers.contains_key("pair"));
+    }
 }
